@@ -206,6 +206,15 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     added = tokenizer.add_tokens(STRUCTURAL_TOKENS)
     model = AutoModelForSeq2SeqLM.from_pretrained(args.model)
+    # Flan-T5 / T5-v1.1 checkpoints ship untied shared & lm_head weights even when
+    # config.tie_word_embeddings defaults to True; update config before resizing so
+    # transformers 5.x does not re-tie and overwrite lm_head.weight with shared.weight.
+    if (
+        hasattr(model, "shared")
+        and hasattr(model, "lm_head")
+        and model.shared.weight.data_ptr() != model.lm_head.weight.data_ptr()
+    ):
+        model.config.tie_word_embeddings = False
     model.resize_token_embeddings(len(tokenizer))
 
     train_ds = Seq2SeqTextDataset(
