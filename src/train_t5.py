@@ -28,6 +28,7 @@ from transformers import (
 from src.sparql_format import (
     STRUCTURAL_TOKENS,
     canonicalize_sparql,
+    normalize_verbalized,
     verbalized_to_sparql,
 )
 
@@ -99,11 +100,14 @@ def count_unks(dataset: Seq2SeqTextDataset, unk_token_id: int | None) -> tuple[i
     return src_unks, tgt_unks
 
 
-def safe_decode(preds: np.ndarray, tokenizer) -> list[str]:
+def safe_decode(preds: np.ndarray, tokenizer, direction: str = "forward") -> list[str]:
     """Replace -100 padding in predictions before decoding."""
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     cleaned = np.where(preds != -100, preds, pad_id)
-    return [s.strip() for s in tokenizer.batch_decode(cleaned, skip_special_tokens=True)]
+    decoded = [s.strip() for s in tokenizer.batch_decode(cleaned, skip_special_tokens=True)]
+    if direction == "forward":
+        return [normalize_verbalized(s) for s in decoded]
+    return decoded
 
 
 def score_predictions(preds: list[str], rows: list[dict], direction: str) -> tuple[dict, list[dict]]:
@@ -114,12 +118,13 @@ def score_predictions(preds: list[str], rows: list[dict], direction: str) -> tup
         s_match = 0
         parse_errors = 0
         for row, pred in zip(rows, preds):
-            v_ok = " ".join(pred.split()) == row["verbalized"]
+            norm_pred = normalize_verbalized(pred)
+            v_ok = norm_pred == row["verbalized"]
             v_match += int(v_ok)
             pred_sparql = None
             s_ok = False
             try:
-                pred_sparql = verbalized_to_sparql(pred, strict=False)
+                pred_sparql = verbalized_to_sparql(norm_pred, strict=False)
                 s_ok = pred_sparql == canonicalize_sparql(row["sparql"])
             except ValueError:
                 parse_errors += 1
@@ -130,7 +135,7 @@ def score_predictions(preds: list[str], rows: list[dict], direction: str) -> tup
                     "kind": row["kind"],
                     "question": row["question"],
                     "gold_verbalized": row["verbalized"],
-                    "pred_verbalized": pred,
+                    "pred_verbalized": norm_pred,
                     "gold_sparql": row["sparql"],
                     "pred_sparql": pred_sparql,
                     "verbalized_match": v_ok,
@@ -184,6 +189,11 @@ def main() -> None:
         "--eval-test",
         action="store_true",
         help="Evaluate the best checkpoint on test.jsonl and save test_predictions.json.",
+    )
+    ap.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Skip training and evaluate the checkpoint specified by --model on dev (and test if --eval-test).",
     )
     args = ap.parse_args()
 
@@ -242,7 +252,7 @@ def main() -> None:
         "generation_num_beams": args.num_beams,
         "bf16": use_bf16,
         "fp16": False,
-        "load_best_model_at_end": True,
+        "load_best_model_at_end": not args.eval_only,
         "metric_for_best_model": metric_for_best,
         "greater_is_better": greater_is_better,
         "save_total_limit": 2,
@@ -253,7 +263,7 @@ def main() -> None:
 
     def compute_metrics(eval_pred) -> dict[str, float]:
         preds, _ = eval_pred
-        decoded = safe_decode(preds, tokenizer)
+        decoded = safe_decode(preds, tokenizer, args.direction)
         metrics, _ = score_predictions(decoded, dev_rows, args.direction)
         return metrics
 
@@ -271,14 +281,14 @@ def main() -> None:
         **tok_kwarg,
     )
 
-    trainer.train()
-
-    best_dir = args.output_dir / "best_model"
-    trainer.save_model(str(best_dir))
-    tokenizer.save_pretrained(str(best_dir))
+    if not args.eval_only:
+        trainer.train()
+        best_dir = args.output_dir / "best_model"
+        trainer.save_model(str(best_dir))
+        tokenizer.save_pretrained(str(best_dir))
 
     dev_out = trainer.predict(dev_ds)
-    dev_preds = safe_decode(dev_out.predictions, tokenizer)
+    dev_preds = safe_decode(dev_out.predictions, tokenizer, args.direction)
     dev_metrics, dev_records = score_predictions(dev_preds, dev_rows, args.direction)
     if "test_loss" in dev_out.metrics:
         dev_metrics["loss"] = float(dev_out.metrics["test_loss"])
@@ -290,6 +300,7 @@ def main() -> None:
     run_config = {
         "model": args.model,
         "direction": args.direction,
+        "eval_only": args.eval_only,
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "lr": args.lr,
@@ -317,7 +328,7 @@ def main() -> None:
             test_rows, tokenizer, args.direction, args.max_source_len, args.max_target_len
         )
         test_out = trainer.predict(test_ds)
-        test_preds = safe_decode(test_out.predictions, tokenizer)
+        test_preds = safe_decode(test_out.predictions, tokenizer, args.direction)
         test_metrics, test_records = score_predictions(test_preds, test_rows, args.direction)
         if "test_loss" in test_out.metrics:
             test_metrics["loss"] = float(test_out.metrics["test_loss"])

@@ -31,6 +31,7 @@ STRUCTURAL_TOKENS: list[str] = [
 ]
 
 _DOT_OUTSIDE_IRI = re.compile(r"\s*\.\s*(?![^<]*>)")
+_STRUCTURAL_TOKEN_RE = re.compile(r"(" + "|".join(re.escape(t) for t in STRUCTURAL_TOKENS) + r")")
 _TERM_RE = re.compile(r"\[[^\[\]]+\]|var_uri|var_x")
 _HEAD_SELECT = re.compile(r"^SELECT\s+DISTINCT\s+\?uri\s+WHERE\s*\{", re.IGNORECASE)
 _HEAD_COUNT = re.compile(r"^SELECT\s+DISTINCT\s+COUNT\(\s*\?uri\s*\)\s+WHERE\s*\{", re.IGNORECASE)
@@ -186,9 +187,14 @@ def sparql_to_verbalized(query: str) -> str:
     return f"{v_head} {' sep_dot '.join(v_triples)} brack_close"
 
 
+def normalize_verbalized(text: str) -> str:
+    """Restore spaces around added structural tokens stripped by SentencePiece decoding."""
+    return " ".join(_STRUCTURAL_TOKEN_RE.sub(r" \1 ", text).split())
+
+
 def verbalized_to_sparql(text: str, strict: bool = True) -> str:
     """Convert SPARKLE-style verbalized form back to canonical SPARQL."""
-    s = " ".join(text.split())
+    s = normalize_verbalized(text)
     if _VHEAD_COUNT.match(s):
         head = "SELECT DISTINCT COUNT(?uri) WHERE {"
         rest = _VHEAD_COUNT.sub("", s, count=1).strip()
