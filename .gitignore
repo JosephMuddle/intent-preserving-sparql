@@ -1,0 +1,26 @@
+﻿# local DBpedia dumps, Fuseki & TDB2 store
+dbpedia_endpoint/
+
+# built ABox tries, link dicts, checkpoints & outputs
+abox_index/
+checkpoints/
+outputs/
+cache/
+*.pkl
+*.trie
+*.safetensors
+*.bin
+*.pt
+
+# local notes & planning docs (kept local-only)
+todo.md
+overview.md
+
+# local config & secrets
+.env
+
+# python & editor
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.vscode/
