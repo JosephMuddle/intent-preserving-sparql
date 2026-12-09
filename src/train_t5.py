@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -234,7 +235,7 @@ def main() -> None:
         "per_device_eval_batch_size": args.eval_batch_size,
         "gradient_accumulation_steps": args.grad_accum,
         "weight_decay": args.weight_decay,
-        "warmup_ratio": args.warmup_ratio,
+        "warmup_steps": int(math.ceil(len(train_ds) / (args.batch_size * args.grad_accum)) * args.epochs * args.warmup_ratio),
         "num_train_epochs": args.epochs,
         "predict_with_generate": True,
         "generation_max_length": args.max_target_len,
