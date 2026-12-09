@@ -1,8 +1,9 @@
-﻿# local DBpedia dumps, Fuseki & TDB2 store
+# local DBpedia dumps, Fuseki & TDB2 store
 dbpedia_endpoint/
 
-# built ABox tries, link dicts, checkpoints & outputs
+# built ABox tries, link dicts, preprocessed data, checkpoints & outputs
 abox_index/
+data/processed/
 checkpoints/
 outputs/
 cache/
@@ -15,6 +16,7 @@ cache/
 # local notes & planning docs (kept local-only)
 todo.md
 overview.md
+architecture.md
 
 # local config & secrets
 .env
