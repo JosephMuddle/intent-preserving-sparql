@@ -591,28 +591,44 @@ def _load_records(input_path: Path, limit: int | None) -> list[dict]:
     return rows[:limit] if limit is not None else rows
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--model", type=str, required=True, help="Fine-tuned T5/Flan-T5 checkpoint or model ID.")
-    ap.add_argument("--abox-dir", type=Path, default=Path("abox_index"))
-    ap.add_argument("--model-slug", type=str, default="t5-small")
-    ap.add_argument("--input", type=Path, default=Path("data/processed/test.jsonl"))
-    ap.add_argument("--output", type=Path, required=True)
-    ap.add_argument("--mode", choices=("abox", "vocab", "unconstrained"), default="abox")
-    ap.add_argument("--num-beams", type=int, default=4)
-    ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--max-triples", type=int, default=3)
-    ap.add_argument("--max-new-tokens", type=int, default=128)
-    ap.add_argument("--limit", type=int, default=None)
-    args = ap.parse_args()
+def _load_model_and_tokenizer(
+    model_path: str,
+    base_model_override: str | None,
+    device: torch.device,
+    dtype: torch.dtype,
+):
+    """Load either a full T5/Flan-T5 model or a PEFT LoRA adapter checkpoint."""
+    load_kw = (
+        {"dtype": dtype}
+        if "dtype" in inspect.signature(AutoModelForSeq2SeqLM.from_pretrained).parameters
+        else {"torch_dtype": dtype}
+    )
+    adapter_cfg = Path(model_path) / "adapter_config.json"
+    if adapter_cfg.exists():
+        try:
+            from peft import PeftConfig, PeftModel
+        except ImportError as exc:
+            raise SystemExit("Install peft (`pip install peft`) to load a LoRA adapter checkpoint.") from exc
+        base_id = base_model_override or PeftConfig.from_pretrained(model_path).base_model_name_or_path
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
+        except Exception:
+            tokenizer = AutoTokenizer.from_pretrained(base_id, use_fast=True)
+        tokenizer.add_tokens(STRUCTURAL_TOKENS)
+        base = AutoModelForSeq2SeqLM.from_pretrained(base_id, **load_kw)
+        if (
+            hasattr(base, "shared")
+            and hasattr(base, "lm_head")
+            and base.shared.weight.data_ptr() != base.lm_head.weight.data_ptr()
+        ):
+            base.config.tie_word_embeddings = False
+        base.resize_token_embeddings(len(tokenizer))
+        model = PeftModel.from_pretrained(base, model_path).to(device).eval()
+        return model, tokenizer
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-
-    tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
     tokenizer.add_tokens(STRUCTURAL_TOKENS)
-    load_kw = {"dtype": dtype} if "dtype" in inspect.signature(AutoModelForSeq2SeqLM.from_pretrained).parameters else {"torch_dtype": dtype}
-    model = AutoModelForSeq2SeqLM.from_pretrained(args.model, **load_kw).to(device).eval()
+    model = AutoModelForSeq2SeqLM.from_pretrained(model_path, **load_kw).to(device).eval()
     if (
         hasattr(model, "shared")
         and hasattr(model, "lm_head")
@@ -620,21 +636,36 @@ def main() -> None:
     ):
         model.config.tie_word_embeddings = False
     model.resize_token_embeddings(len(tokenizer))
+    return model, tokenizer
 
-    abox = None
+
+def decode_records(
+    model,
+    tokenizer,
+    abox: ABoxIndex | None,
+    rows: list[dict],
+    mode: str = "abox",
+    num_beams: int = 4,
+    batch_size: int = 8,
+    max_triples: int = 3,
+    max_new_tokens: int = 128,
+    device: torch.device | None = None,
+) -> list[dict]:
+    """Decode question records with constrained ABox/vocab beam search or unconstrained."""
+    if device is None:
+        device = next(model.parameters()).device
+
     fsm = None
-    if args.mode in ("abox", "vocab"):
-        t0 = time.perf_counter()
-        abox = ABoxIndex.load(args.abox_dir, args.model_slug)
-        print(f"Loaded ABoxIndex ({args.model_slug}) in {time.perf_counter() - t0:.2f}s", flush=True)
-        fsm = SPARQLStateMachine(tokenizer, abox, mode=args.mode, max_triples=args.max_triples)
+    if mode in ("abox", "vocab"):
+        if abox is None:
+            raise ValueError(f"ABoxIndex is required for mode={mode!r}")
+        fsm = SPARQLStateMachine(tokenizer, abox, mode=mode, max_triples=max_triples)
 
-    rows = _load_records(args.input, args.limit)
     results: list[dict] = []
     t_start = time.perf_counter()
 
-    for b_start in range(0, len(rows), args.batch_size):
-        batch = rows[b_start : b_start + args.batch_size]
+    for b_start in range(0, len(rows), batch_size):
+        batch = rows[b_start : b_start + batch_size]
         prompts = ["translate question to sparql: " + r["question"] for r in batch]
         enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=192).to(device)
 
@@ -645,16 +676,16 @@ def main() -> None:
             fsm.clear_cache()
             item_masks = [RuntimeMask.from_record(r, abox, tokenizer) for r in batch]
             processor = ConstrainedMaskingTaxProcessor(
-                fsm, num_beams=args.num_beams, batch_start_idx=b_start, item_masks=item_masks
+                fsm, num_beams=num_beams, batch_start_idx=b_start, item_masks=item_masks
             )
             logits_proc.append(processor)
 
         with torch.no_grad():
             gen = model.generate(
                 **enc,
-                max_new_tokens=args.max_new_tokens,
-                num_beams=args.num_beams,
-                num_return_sequences=args.num_beams,
+                max_new_tokens=max_new_tokens,
+                num_beams=num_beams,
+                num_return_sequences=num_beams,
                 do_sample=False,
                 logits_processor=logits_proc,
                 return_dict_in_generate=True,
@@ -662,12 +693,16 @@ def main() -> None:
             )
 
         seqs = gen.sequences.cpu()
-        beam_scores = gen.sequences_scores.cpu().tolist() if getattr(gen, "sequences_scores", None) is not None else [0.0] * len(seqs)
+        beam_scores = (
+            gen.sequences_scores.cpu().tolist()
+            if getattr(gen, "sequences_scores", None) is not None
+            else [0.0] * len(seqs)
+        )
 
         for i, r in enumerate(batch):
             beams_out: list[dict] = []
-            for k in range(args.num_beams):
-                flat_idx = i * args.num_beams + k
+            for k in range(num_beams):
+                flat_idx = i * num_beams + k
                 seq_ids = tuple(seqs[flat_idx].tolist())[1:]
                 text = (
                     fsm.reconstruct_verbalized(seq_ids, mask=item_masks[i]) if fsm is not None else None
@@ -698,20 +733,65 @@ def main() -> None:
                     "id": str(r.get("id", b_start + i)),
                     "kind": r.get("kind", ""),
                     **({"category": r["category"]} if "category" in r else {}),
+                    **({"oov_source": r["oov_source"]} if "oov_source" in r else {}),
                     "question": r["question"],
                     "gold_sparql": gold_sparql,
                     "gold_verbalized": r.get("verbalized") or r.get("gold_verbalized") or "",
                     "pred_sparql": top["sparql"],
                     "pred_verbalized": top["verbalized"],
-                    "sparql_match": top["sparql"] == gold_sparql if top["sparql"] else False,
+                    "sparql_match": top["sparql"] == gold_sparql if (top["sparql"] and gold_sparql) else False,
                     "beams": beams_out,
                 }
             )
 
         done = min(b_start + len(batch), len(rows))
-        if done % 100 == 0 or done == len(rows):
+        if done % 100 == 0 or done == len(rows) or len(rows) <= 100:
             em = sum(x["sparql_match"] for x in results) / len(results)
             print(f"  decoded {done}/{len(rows)} ({time.perf_counter() - t_start:.1f}s) | top1_em={em:.4f}", flush=True)
+
+    return results
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--model", type=str, required=True, help="Fine-tuned T5/Flan-T5 checkpoint, LoRA adapter, or model ID.")
+    ap.add_argument("--base-model", type=str, default=None, help="Optional base model override when --model is a LoRA adapter.")
+    ap.add_argument("--abox-dir", type=Path, default=Path("abox_index"))
+    ap.add_argument("--model-slug", type=str, default="t5-small")
+    ap.add_argument("--input", type=Path, default=Path("data/processed/test.jsonl"))
+    ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--mode", choices=("abox", "vocab", "unconstrained"), default="abox")
+    ap.add_argument("--num-beams", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--max-triples", type=int, default=3)
+    ap.add_argument("--max-new-tokens", type=int, default=128)
+    ap.add_argument("--limit", type=int, default=None)
+    args = ap.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+
+    model, tokenizer = _load_model_and_tokenizer(args.model, args.base_model, device, dtype)
+
+    abox = None
+    if args.mode in ("abox", "vocab"):
+        t0 = time.perf_counter()
+        abox = ABoxIndex.load(args.abox_dir, args.model_slug)
+        print(f"Loaded ABoxIndex ({args.model_slug}) in {time.perf_counter() - t0:.2f}s", flush=True)
+
+    rows = _load_records(args.input, args.limit)
+    results = decode_records(
+        model=model,
+        tokenizer=tokenizer,
+        abox=abox,
+        rows=rows,
+        mode=args.mode,
+        num_beams=args.num_beams,
+        batch_size=args.batch_size,
+        max_triples=args.max_triples,
+        max_new_tokens=args.max_new_tokens,
+        device=device,
+    )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")

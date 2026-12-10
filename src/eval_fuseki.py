@@ -57,6 +57,7 @@ def ping_fuseki(endpoint: str, timeout: float = 2.0) -> bool:
 
 def start_fuseki(dbpedia_dir: Path, port: int = 3030, wait_seconds: float = 60.0) -> subprocess.Popen:
     """Launch local Apache Jena Fuseki over `dbpedia_dir/tdb2` and wait until ready."""
+    dbpedia_dir = dbpedia_dir.resolve()
     fuseki_jar = dbpedia_dir / "apache-jena-fuseki-5.5.0" / "fuseki-server.jar"
     tdb_dir = dbpedia_dir / "tdb2"
     if not fuseki_jar.exists():

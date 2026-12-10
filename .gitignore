@@ -6,6 +6,7 @@ abox_index/
 data/processed/
 checkpoints/
 outputs/
+results/
 cache/
 *.pkl
 *.trie
