@@ -24,7 +24,7 @@ import numpy as np
 import torch
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, LogitsProcessor, LogitsProcessorList
 
-from src.abox_index import ABoxIndex, CSRTrie, build_csr_trie
+from src.abox_index import ABoxIndex, CSRTrie, RuntimeMask, build_csr_trie, compute_dead_nodes
 from src.sparql_format import (
     RDF_TYPE_VERBALIZED,
     STRUCTURAL_TOKENS,
@@ -79,10 +79,90 @@ class SPARQLStateMachine:
             for idx, h in enumerate(HEADER_STRINGS)
         ]
         self.header_trie, _ = build_csr_trie(hdr_seqs)
-        self._prefix_cache: dict[tuple[int, ...], _DecodeState] = {}
+        self._prefix_cache: dict[tuple[RuntimeMask | None, tuple[int, ...]], _DecodeState] = {}
+        self._masked_ent_rel_cache: dict[tuple[RuntimeMask, int], CSRTrie] = {}
+        self._tail_dead_cache: dict[tuple[RuntimeMask, int, str], frozenset[int]] = {}
 
     def clear_cache(self) -> None:
         self._prefix_cache.clear()
+        self._masked_ent_rel_cache.clear()
+        self._tail_dead_cache.clear()
+
+    def _outgoing_preds_masked(self, subj_id: int, mask: RuntimeMask | None) -> np.ndarray:
+        preds = self.abox.outgoing_preds(subj_id)
+        if mask is None or (subj_id not in mask.affected_heads and not mask.masked_pred_ids):
+            return preds
+        kept = [
+            pid
+            for pid in preds.tolist()
+            if pid not in mask.masked_pred_ids and (subj_id, pid) not in mask.masked_head_rel
+        ]
+        return np.asarray(kept, dtype=np.uint32)
+
+    def _entity_rel_trie_for(self, subj_id: int, mask: RuntimeMask | None) -> CSRTrie:
+        if mask is None or (subj_id not in mask.affected_heads and not mask.masked_pred_ids):
+            return self._entity_rel_trie(subj_id)
+        key = (mask, subj_id)
+        cached = self._masked_ent_rel_cache.get(key)
+        if cached is not None:
+            return cached
+        preds = self._outgoing_preds_masked(subj_id, mask)
+        seqs = [
+            (self.abox.pred_tokens(int(pid)).astype(">u2", copy=False).tobytes(), int(pid))
+            for pid in preds
+        ]
+        trie, _ = build_csr_trie(seqs)
+        self._masked_ent_rel_cache[key] = trie
+        return trie
+
+    def _tail_dead_nodes(self, pred_id: int, trie: CSRTrie, trie_kind: str, mask: RuntimeMask | None) -> frozenset[int]:
+        if mask is None or (pred_id not in mask.affected_tail_preds and not mask.masked_entity_ids):
+            return frozenset()
+        key = (mask, pred_id, trie_kind)
+        cached = self._tail_dead_cache.get(key)
+        if cached is not None:
+            return cached
+
+        masked_tails = {o for p, o in mask.masked_rel_tail if p == pred_id} | mask.masked_entity_ids
+        if trie_kind == "tail_check":
+            extra = [self.abox.entities[eid] for eid in masked_tails if eid not in mask.masked_entity_ids]
+            dead_extra = (
+                compute_dead_nodes(trie, self.tokenizer(extra, add_special_tokens=False)["input_ids"])
+                if extra
+                else frozenset()
+            )
+            dead = mask.dead_entity_nodes | dead_extra
+        else:
+            # tail_pred trie only holds tails valid for pred_id in the base ABox
+            present = [self.abox.entities[eid] for eid in masked_tails if self.abox.has_tail(pred_id, eid)]
+            dead = (
+                compute_dead_nodes(trie, self.tokenizer(present, add_special_tokens=False)["input_ids"])
+                if present
+                else frozenset()
+            )
+        self._tail_dead_cache[key] = dead
+        return dead
+
+    @staticmethod
+    def _filter_trie_tokens(
+        trie: CSRTrie,
+        node: int,
+        dead_nodes: frozenset[int] = frozenset(),
+        leaf_allowed=None,
+    ) -> np.ndarray:
+        toks = trie.legal_tokens(node).astype(np.int64)
+        if toks.size == 0 or (not dead_nodes and leaf_allowed is None):
+            return toks
+        keep: list[int] = []
+        for tok in toks.tolist():
+            child = trie.step(node, tok)
+            if child in dead_nodes:
+                continue
+            if leaf_allowed is not None and trie.is_terminal(child) and trie.legal_tokens(child).size == 0:
+                if not leaf_allowed(trie.terminal_id(child)):
+                    continue
+            keep.append(tok)
+        return np.asarray(keep, dtype=np.int64)
 
     @functools.lru_cache(maxsize=4096)
     def _entity_rel_trie(self, subj_id: int) -> CSRTrie:
@@ -106,7 +186,7 @@ class SPARQLStateMachine:
         trie, _ = build_csr_trie(seqs)
         return trie
 
-    def _resolve_trie(self, state: _DecodeState) -> CSRTrie:
+    def _resolve_trie(self, state: _DecodeState, mask: RuntimeMask | None = None) -> CSRTrie:
         kind = state.trie_kind
         if kind == "header":
             return self.header_trie
@@ -115,29 +195,30 @@ class SPARQLStateMachine:
         if kind == "rel_all":
             return self.abox.relation_trie
         if kind == "rel_ent":
-            return self._entity_rel_trie(state.subj_id)
+            return self._entity_rel_trie_for(state.subj_id, mask)
         if kind == "class":
             return self.abox.class_trie
         if kind == "tail_pred":
             return self._pred_tail_trie(state.pred_id)
         raise RuntimeError(f"Unknown trie_kind: {kind}")
 
-    def state_for(self, seq: tuple[int, ...]) -> _DecodeState:
-        cached = self._prefix_cache.get(seq)
+    def state_for(self, seq: tuple[int, ...], mask: RuntimeMask | None = None) -> _DecodeState:
+        key = (mask, seq)
+        cached = self._prefix_cache.get(key)
         if cached is not None:
             return cached
         if not seq:
             st = _DecodeState(slot="HEADER", triples=0, hdr_node=0, trie_kind="header", trie_node=0)
-            self._prefix_cache[seq] = st
+            self._prefix_cache[key] = st
             return st
-        prev = self.state_for(seq[:-1])
-        st = self._advance(prev, seq[-1])
-        self._prefix_cache[seq] = st
+        prev = self.state_for(seq[:-1], mask=mask)
+        st = self._advance(prev, seq[-1], mask=mask)
+        self._prefix_cache[key] = st
         return st
 
-    def _enter_predicate(self, triples: int, subj_id: int) -> _DecodeState:
+    def _enter_predicate(self, triples: int, subj_id: int, mask: RuntimeMask | None = None) -> _DecodeState:
         if self.mode == "abox" and subj_id >= 0:
-            trie = self._entity_rel_trie(subj_id)
+            trie = self._entity_rel_trie_for(subj_id, mask)
             if trie.num_edges == 0:
                 return _DecodeState(slot="DONE", triples=triples)
             return _DecodeState(
@@ -204,7 +285,7 @@ class SPARQLStateMachine:
             pred_id=pred_id,
         )
 
-    def _advance(self, st: _DecodeState, tok: int) -> _DecodeState:
+    def _advance(self, st: _DecodeState, tok: int, mask: RuntimeMask | None = None) -> _DecodeState:
         if st.slot in ("DONE", "FINISHED"):
             if tok == self.eos_id:
                 return _DecodeState(slot="FINISHED", triples=st.triples)
@@ -220,22 +301,28 @@ class SPARQLStateMachine:
 
         if st.slot == "SUBJECT":
             if st.trie_node < 0 and tok in self.var_ids:
-                return self._enter_predicate(st.triples, -1)
+                return self._enter_predicate(st.triples, -1, mask=mask)
             start_node = 0 if st.trie_node < 0 else st.trie_node
             nxt = self.abox.entity_trie.step(start_node, tok)
             if nxt < 0:
                 return _DecodeState(slot="DONE", triples=st.triples)
             if self.abox.entity_trie.is_terminal(nxt) and self.abox.entity_trie.legal_tokens(nxt).size == 0:
-                return self._enter_predicate(st.triples, self.abox.entity_trie.terminal_id(nxt))
+                eid = self.abox.entity_trie.terminal_id(nxt)
+                if mask is not None and eid in mask.masked_entity_ids:
+                    return _DecodeState(slot="DONE", triples=st.triples)
+                return self._enter_predicate(st.triples, eid, mask=mask)
             return _DecodeState(slot="SUBJECT", triples=st.triples, trie_kind="entity", trie_node=nxt)
 
         if st.slot == "PREDICATE":
-            trie = self._resolve_trie(st)
+            trie = self._resolve_trie(st, mask=mask)
             nxt = trie.step(st.trie_node, tok)
             if nxt < 0:
                 return _DecodeState(slot="DONE", triples=st.triples)
             if trie.is_terminal(nxt) and trie.legal_tokens(nxt).size == 0:
-                return self._enter_object(st.triples, st.subj_id, trie.terminal_id(nxt))
+                pid = trie.terminal_id(nxt)
+                if mask is not None and (pid in mask.masked_pred_ids or (st.subj_id >= 0 and (st.subj_id, pid) in mask.masked_head_rel)):
+                    return _DecodeState(slot="DONE", triples=st.triples)
+                return self._enter_object(st.triples, st.subj_id, pid)
             return _DecodeState(
                 slot="PREDICATE",
                 triples=st.triples,
@@ -247,12 +334,16 @@ class SPARQLStateMachine:
         if st.slot == "OBJECT":
             if st.trie_node < 0 and (not st.is_rdf_type) and tok in self.var_ids:
                 return _DecodeState(slot="AFTER_OBJECT", triples=st.triples)
-            trie = self._resolve_trie(st)
+            trie = self._resolve_trie(st, mask=mask)
             start_node = 0 if st.trie_node < 0 else st.trie_node
             nxt = trie.step(start_node, tok)
             if nxt < 0:
                 return _DecodeState(slot="DONE", triples=st.triples)
             if trie.is_terminal(nxt) and trie.legal_tokens(nxt).size == 0:
+                if (not st.is_rdf_type) and mask is not None:
+                    eid = trie.terminal_id(nxt)
+                    if eid in mask.masked_entity_ids or (st.pred_id, eid) in mask.masked_rel_tail:
+                        return _DecodeState(slot="DONE", triples=st.triples)
                 return _DecodeState(slot="AFTER_OBJECT", triples=st.triples)
             return _DecodeState(
                 slot="OBJECT",
@@ -271,7 +362,7 @@ class SPARQLStateMachine:
 
         return _DecodeState(slot="FINISHED", triples=st.triples)
 
-    def reconstruct_verbalized(self, seq: tuple[int, ...]) -> str | None:
+    def reconstruct_verbalized(self, seq: tuple[int, ...], mask: RuntimeMask | None = None) -> str | None:
         """Reconstruct lossless verbalized string from trie terminal IDs, preserving `<unk>` items."""
         parts: list[str] = []
         completed = False
@@ -281,7 +372,7 @@ class SPARQLStateMachine:
             if tok == self.eos_id or tok == self.pad_id:
                 break
 
-            nxt_st = self._advance(st, tok)
+            nxt_st = self._advance(st, tok, mask=mask)
 
             if st.slot == "HEADER":
                 nxt = self.header_trie.step(st.hdr_node, tok)
@@ -302,7 +393,7 @@ class SPARQLStateMachine:
                         parts.append(self.abox.entities[self.abox.entity_trie.terminal_id(nxt)])
 
             elif st.slot == "PREDICATE":
-                trie = self._resolve_trie(st)
+                trie = self._resolve_trie(st, mask=mask)
                 nxt = trie.step(st.trie_node, tok)
                 if nxt < 0:
                     return None
@@ -313,7 +404,7 @@ class SPARQLStateMachine:
                 if st.trie_node < 0 and (not st.is_rdf_type) and tok in self.var_ids:
                     parts.append("var_uri" if tok == self.var_uri_id else "var_x")
                 else:
-                    trie = self._resolve_trie(st)
+                    trie = self._resolve_trie(st, mask=mask)
                     start_node = 0 if st.trie_node < 0 else st.trie_node
                     nxt = trie.step(start_node, tok)
                     if nxt < 0:
@@ -335,9 +426,9 @@ class SPARQLStateMachine:
 
         return normalize_verbalized(" ".join(parts)) if completed else None
 
-    def legal_tokens(self, seq: tuple[int, ...]) -> tuple[str, np.ndarray]:
+    def legal_tokens(self, seq: tuple[int, ...], mask: RuntimeMask | None = None) -> tuple[str, np.ndarray]:
         """Return `(slot_name, sorted_legal_token_ids)` for the current prefix `seq`."""
-        st = self.state_for(seq)
+        st = self.state_for(seq, mask=mask)
         if st.slot == "FINISHED":
             return "FINISHED", np.array([self.pad_id, self.eos_id], dtype=np.int64)
         if st.slot == "DONE":
@@ -352,55 +443,57 @@ class SPARQLStateMachine:
             return "HEADER", toks
 
         if st.slot == "SUBJECT":
-            if st.trie_node < 0:
-                ent_toks = self.abox.entity_trie.legal_tokens(0).astype(np.int64)
-                return "SUBJECT", np.unique(np.concatenate([np.array(self.var_ids, dtype=np.int64), ent_toks]))
-            toks = self.abox.entity_trie.legal_tokens(st.trie_node).astype(np.int64)
-            if self.mode == "abox" and toks.size:
+            dead = mask.dead_entity_nodes if mask is not None else frozenset()
+            leaf_allowed = None
+            if self.mode == "abox":
                 indptr = self.abox.head_rel.indptr
-                keep = []
-                for tok in toks.tolist():
-                    child = self.abox.entity_trie.step(st.trie_node, tok)
-                    if self.abox.entity_trie.is_terminal(child) and self.abox.entity_trie.legal_tokens(child).size == 0:
-                        eid = self.abox.entity_trie.terminal_id(child)
-                        if indptr[eid + 1] > indptr[eid]:
-                            keep.append(tok)
-                    else:
-                        keep.append(tok)
-                toks = np.asarray(keep, dtype=np.int64)
-            if toks.size == 0:
+                if mask is None or (not mask.affected_heads and not mask.masked_pred_ids):
+                    leaf_allowed = lambda eid: bool(indptr[eid + 1] > indptr[eid])
+                else:
+                    leaf_allowed = lambda eid: bool(self._outgoing_preds_masked(eid, mask).size > 0)
+
+            start_node = 0 if st.trie_node < 0 else st.trie_node
+            ent_toks = self._filter_trie_tokens(self.abox.entity_trie, start_node, dead, leaf_allowed)
+            if st.trie_node < 0:
+                return "SUBJECT", np.unique(np.concatenate([np.array(self.var_ids, dtype=np.int64), ent_toks]))
+            if ent_toks.size == 0:
                 return "DONE", np.array([self.eos_id], dtype=np.int64)
-            return "SUBJECT", toks
+            return "SUBJECT", ent_toks
 
         if st.slot == "PREDICATE":
-            trie = self._resolve_trie(st)
-            toks = trie.legal_tokens(st.trie_node).astype(np.int64)
+            trie = self._resolve_trie(st, mask=mask)
+            dead = (
+                mask.dead_relation_nodes
+                if (mask is not None and st.trie_kind == "rel_all")
+                else frozenset()
+            )
+            toks = self._filter_trie_tokens(trie, st.trie_node, dead)
             if toks.size == 0:
                 return "DONE", np.array([self.eos_id], dtype=np.int64)
             return "PREDICATE", toks
 
         if st.slot == "OBJECT":
-            if st.trie_node < 0:
-                extra = np.empty(0, dtype=np.int64)
-                if st.trie_kind:
-                    trie = self._resolve_trie(st)
-                    extra = trie.legal_tokens(0).astype(np.int64)
-                if st.is_rdf_type:
-                    return "OBJECT", extra if extra.size else np.array([self.eos_id], dtype=np.int64)
-                return "OBJECT", np.unique(np.concatenate([np.array(self.var_ids, dtype=np.int64), extra]))
+            trie = self._resolve_trie(st, mask=mask) if st.trie_kind else None
+            dead = frozenset()
+            leaf_allowed = None
+            if trie is not None and not st.is_rdf_type:
+                if st.trie_kind == "entity":
+                    dead = mask.dead_entity_nodes if mask is not None else frozenset()
+                else:
+                    dead = self._tail_dead_nodes(st.pred_id, trie, st.trie_kind, mask)
+                    if st.trie_kind == "tail_check":
+                        leaf_allowed = lambda eid: self.abox.has_tail(st.pred_id, eid)
 
-            trie = self._resolve_trie(st)
-            toks = trie.legal_tokens(st.trie_node).astype(np.int64)
-            if st.trie_kind == "tail_check" and toks.size:
-                keep = []
-                for tok in toks.tolist():
-                    child = trie.step(st.trie_node, tok)
-                    if trie.is_terminal(child) and trie.legal_tokens(child).size == 0:
-                        if self.abox.has_tail(st.pred_id, trie.terminal_id(child)):
-                            keep.append(tok)
-                    else:
-                        keep.append(tok)
-                toks = np.asarray(keep, dtype=np.int64)
+            start_node = 0 if st.trie_node < 0 else st.trie_node
+            toks = (
+                self._filter_trie_tokens(trie, start_node, dead, leaf_allowed)
+                if trie is not None
+                else np.empty(0, dtype=np.int64)
+            )
+            if st.trie_node < 0:
+                if st.is_rdf_type:
+                    return "OBJECT", toks if toks.size else np.array([self.eos_id], dtype=np.int64)
+                return "OBJECT", np.unique(np.concatenate([np.array(self.var_ids, dtype=np.int64), toks]))
             if toks.size == 0:
                 return "DONE", np.array([self.eos_id], dtype=np.int64)
             return "OBJECT", toks
@@ -416,10 +509,12 @@ class ConstrainedMaskingTaxProcessor(LogitsProcessor):
         fsm: SPARQLStateMachine,
         num_beams: int,
         batch_start_idx: int = 0,
+        item_masks: list[RuntimeMask | None] | None = None,
     ) -> None:
         self.fsm = fsm
         self.num_beams = num_beams
         self.batch_start_idx = batch_start_idx
+        self.item_masks = item_masks
         # Keyed by (batch_item_offset, prefix_tuple) -> (slot, tax, {tok: raw_logprob})
         self.step_records: dict[tuple[int, tuple[int, ...]], tuple[str, float, dict[int, float]]] = {}
 
@@ -428,7 +523,8 @@ class ConstrainedMaskingTaxProcessor(LogitsProcessor):
         for row in range(scores.shape[0]):
             item_idx = row // self.num_beams
             seq = tuple(input_ids[row].tolist())[1:]  # drop leading decoder_start_token_id
-            slot, legal = self.fsm.legal_tokens(seq)
+            mask = self.item_masks[item_idx] if self.item_masks is not None else None
+            slot, legal = self.fsm.legal_tokens(seq, mask=mask)
             if legal.size == 0:
                 legal = np.array([self.fsm.eos_id], dtype=np.int64)
 
@@ -543,10 +639,14 @@ def main() -> None:
         enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=192).to(device)
 
         processor = None
+        item_masks: list[RuntimeMask | None] = [None] * len(batch)
         logits_proc = LogitsProcessorList()
         if fsm is not None:
             fsm.clear_cache()
-            processor = ConstrainedMaskingTaxProcessor(fsm, num_beams=args.num_beams, batch_start_idx=b_start)
+            item_masks = [RuntimeMask.from_record(r, abox, tokenizer) for r in batch]
+            processor = ConstrainedMaskingTaxProcessor(
+                fsm, num_beams=args.num_beams, batch_start_idx=b_start, item_masks=item_masks
+            )
             logits_proc.append(processor)
 
         with torch.no_grad():
@@ -569,9 +669,9 @@ def main() -> None:
             for k in range(args.num_beams):
                 flat_idx = i * args.num_beams + k
                 seq_ids = tuple(seqs[flat_idx].tolist())[1:]
-                text = (fsm.reconstruct_verbalized(seq_ids) if fsm is not None else None) or normalize_verbalized(
-                    tokenizer.decode(seqs[flat_idx], skip_special_tokens=True)
-                )
+                text = (
+                    fsm.reconstruct_verbalized(seq_ids, mask=item_masks[i]) if fsm is not None else None
+                ) or normalize_verbalized(tokenizer.decode(seqs[flat_idx], skip_special_tokens=True))
                 sparql_str = None
                 try:
                     sparql_str = verbalized_to_sparql(text, strict=False)
@@ -597,9 +697,10 @@ def main() -> None:
                 {
                     "id": str(r.get("id", b_start + i)),
                     "kind": r.get("kind", ""),
+                    **({"category": r["category"]} if "category" in r else {}),
                     "question": r["question"],
                     "gold_sparql": gold_sparql,
-                    "gold_verbalized": r.get("verbalized", ""),
+                    "gold_verbalized": r.get("verbalized") or r.get("gold_verbalized") or "",
                     "pred_sparql": top["sparql"],
                     "pred_verbalized": top["verbalized"],
                     "sparql_match": top["sparql"] == gold_sparql if top["sparql"] else False,

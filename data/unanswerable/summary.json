@@ -1,0 +1,51 @@
+{
+  "dev_edge_deleted": {
+    "count": 100,
+    "kinds": {
+      "ASK": 7,
+      "SELECT": 80,
+      "COUNT": 13
+    }
+  },
+  "dev_oov_vocab": {
+    "count": 100,
+    "targets": {
+      "predicate": 50,
+      "entity": 50
+    },
+    "kinds": {
+      "SELECT": 80,
+      "COUNT": 14,
+      "ASK": 6
+    }
+  },
+  "test_edge_deleted": {
+    "count": 300,
+    "kinds": {
+      "SELECT": 239,
+      "ASK": 25,
+      "COUNT": 36
+    }
+  },
+  "test_oov_vocab": {
+    "count": 300,
+    "targets": {
+      "entity": 150,
+      "predicate": 150
+    },
+    "kinds": {
+      "SELECT": 240,
+      "COUNT": 36,
+      "ASK": 24
+    }
+  },
+  "type_consistent_absent": {
+    "total_rows": 400,
+    "categories": {
+      "SYNTH_KG_INCOMPLETE": 200,
+      "SYNTH_ANSWERABLE_CONTROL": 200
+    },
+    "unique_classes": 32,
+    "unique_predicates": 106
+  }
+}

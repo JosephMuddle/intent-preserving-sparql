@@ -307,3 +307,104 @@ class ABoxIndex:
         s = int(self.pred_tok_indptr[pred_id])
         e = int(self.pred_tok_indptr[pred_id + 1])
         return self.pred_tok_ids[s:e]
+
+
+def compute_dead_nodes(trie: CSRTrie, token_seqs: list[list[int]]) -> frozenset[int]:
+    """Return non-root trie node IDs whose entire subtrees are masked."""
+    if not token_seqs:
+        return frozenset()
+    paths: list[list[int]] = []
+    masked_nodes: set[int] = set()
+    for seq in token_seqs:
+        node = 0
+        path = [0]
+        ok = True
+        for tok in seq:
+            node = trie.step(node, int(tok))
+            if node < 0:
+                ok = False
+                break
+            path.append(node)
+        if ok and len(path) > 1 and trie.is_terminal(path[-1]):
+            masked_nodes.add(path[-1])
+            paths.append(path)
+
+    if not paths:
+        return frozenset()
+
+    dead: set[int] = set()
+    max_depth = max(len(p) - 1 for p in paths)
+    by_depth: dict[int, set[int]] = {}
+    for p in paths:
+        for d in range(1, len(p)):
+            by_depth.setdefault(d, set()).add(p[d])
+
+    for d in range(max_depth, 0, -1):
+        for n in by_depth.get(d, ()):
+            if trie.is_terminal(n) and n not in masked_nodes:
+                continue
+            s = int(trie.indptr[n])
+            e = int(trie.indptr[n + 1])
+            if all(int(trie.edge_dst[idx]) in dead for idx in range(s, e)):
+                dead.add(n)
+    return frozenset(dead)
+
+
+@dataclass(frozen=True)
+class RuntimeMask:
+    """Zero-copy per-query mask holding out edges, entities, or predicates at decode time."""
+
+    masked_head_rel: frozenset[tuple[int, int]] = frozenset()
+    masked_rel_tail: frozenset[tuple[int, int]] = frozenset()
+    masked_pred_ids: frozenset[int] = frozenset()
+    masked_entity_ids: frozenset[int] = frozenset()
+    dead_entity_nodes: frozenset[int] = frozenset()
+    dead_relation_nodes: frozenset[int] = frozenset()
+    affected_heads: frozenset[int] = frozenset()
+    affected_tail_preds: frozenset[int] = frozenset()
+
+    @classmethod
+    def from_record(cls, record: dict, abox: ABoxIndex, tokenizer) -> "RuntimeMask | None":
+        """Build a RuntimeMask from optional holdout fields on an input record."""
+        ent_strs = [e for e in record.get("masked_entities", ()) if e in abox.entity_to_id]
+        pred_strs = [p for p in record.get("masked_predicates", ()) if p in abox.pred_to_id]
+        hr_pairs = [
+            (abox.entity_to_id[s], abox.pred_to_id[p])
+            for s, p in record.get("masked_head_rel", ())
+            if s in abox.entity_to_id and p in abox.pred_to_id
+        ]
+        rt_pairs = [
+            (abox.pred_to_id[p], abox.entity_to_id[o])
+            for p, o in record.get("masked_rel_tail", ())
+            if p in abox.pred_to_id and o in abox.entity_to_id
+        ]
+        if not (ent_strs or pred_strs or hr_pairs or rt_pairs):
+            return None
+
+        masked_entity_ids = frozenset(abox.entity_to_id[e] for e in ent_strs)
+        masked_pred_ids = frozenset(abox.pred_to_id[p] for p in pred_strs)
+        dead_ent = (
+            compute_dead_nodes(abox.entity_trie, tokenizer(ent_strs, add_special_tokens=False)["input_ids"])
+            if ent_strs
+            else frozenset()
+        )
+        dead_rel = (
+            compute_dead_nodes(
+                abox.relation_trie,
+                [abox.pred_tokens(pid).tolist() for pid in masked_pred_ids],
+            )
+            if masked_pred_ids
+            else frozenset()
+        )
+        masked_hr = frozenset(hr_pairs)
+        masked_rt = frozenset(rt_pairs)
+        return cls(
+            masked_head_rel=masked_hr,
+            masked_rel_tail=masked_rt,
+            masked_pred_ids=masked_pred_ids,
+            masked_entity_ids=masked_entity_ids,
+            dead_entity_nodes=dead_ent,
+            dead_relation_nodes=dead_rel,
+            affected_heads=frozenset(h for h, _ in masked_hr),
+            affected_tail_preds=frozenset(p for p, _ in masked_rt),
+        )
