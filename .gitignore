@@ -17,6 +17,7 @@ cache/
 
 # local notes & markdown files (kept local-only; already-tracked README.md remains tracked unless explicitly untracked)
 *.md
+paper/
 
 # local config & secrets
 .env

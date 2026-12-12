@@ -270,6 +270,22 @@ def _find_lora_targets(model: torch.nn.Module, requested: list[str]) -> list[str
     return [t for t in requested if t in present]
 
 
+def _find_latest_checkpoint(ckpt_dir: Path) -> str | None:
+    """Return the path to the highest-step `checkpoint-<N>` directory inside `ckpt_dir`, or None."""
+    if not ckpt_dir.exists():
+        return None
+    candidates: list[tuple[int, Path]] = []
+    for p in ckpt_dir.glob("checkpoint-*"):
+        if p.is_dir():
+            suffix = p.name.split("checkpoint-", 1)[1]
+            if suffix.isdigit():
+                candidates.append((int(suffix), p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return str(candidates[-1][1])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", type=str, default="t5-small", help="Base T5/Flan-T5 checkpoint ID.")
@@ -309,6 +325,17 @@ def main() -> None:
         "--eval-only",
         action="store_true",
         help="Skip training and evaluate the checkpoint specified by --model on dev (and test if --eval-test).",
+    )
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="Auto-resume training from the latest checkpoint-* folder under <output-dir>/checkpoints if present.",
+    )
+    ap.add_argument(
+        "--resume-from-checkpoint",
+        type=str,
+        default=None,
+        help="Explicit HuggingFace Trainer checkpoint path to resume training from.",
     )
     args = ap.parse_args()
 
@@ -462,7 +489,12 @@ def main() -> None:
     )
 
     if not args.eval_only:
-        trainer.train()
+        resume_ckpt = args.resume_from_checkpoint or (
+            _find_latest_checkpoint(args.output_dir / "checkpoints") if args.resume else None
+        )
+        if resume_ckpt is not None:
+            print(f"Resuming training from checkpoint: {resume_ckpt}")
+        trainer.train(resume_from_checkpoint=resume_ckpt)
         best_dir = args.output_dir / "best_model"
         trainer.save_model(str(best_dir))
         tokenizer.save_pretrained(str(best_dir))
