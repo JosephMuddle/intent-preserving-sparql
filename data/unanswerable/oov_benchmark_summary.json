@@ -1,0 +1,100 @@
+{
+  "elapsed_seconds": 112.64,
+  "min_created_at": "2016-05-01",
+  "seed": 42,
+  "mintaka_post2016": {
+    "total_mintaka_candidates": 2316,
+    "unique_verified_post2016_qids": 190,
+    "total_verified_questions": 288,
+    "dev_count": 72,
+    "test_count": 216,
+    "dev_unique_qids": 42,
+    "test_unique_qids": 148,
+    "dev_test_qid_overlap": 0,
+    "dev_kinds": {
+      "ASK": 18,
+      "SELECT": 42,
+      "COUNT": 12
+    },
+    "test_kinds": {
+      "SELECT": 148,
+      "COUNT": 26,
+      "ASK": 42
+    },
+    "dev_complexity": {
+      "yesno": 18,
+      "multihop": 13,
+      "count": 12,
+      "intersection": 14,
+      "generic": 15
+    },
+    "test_complexity": {
+      "intersection": 51,
+      "count": 26,
+      "yesno": 42,
+      "generic": 67,
+      "multihop": 30
+    },
+    "dev_domains": {
+      "movies": 27,
+      "music": 18,
+      "videogames": 16,
+      "sports": 5,
+      "politics": 4,
+      "books": 1,
+      "history": 1
+    },
+    "test_domains": {
+      "politics": 19,
+      "videogames": 58,
+      "movies": 30,
+      "sports": 25,
+      "music": 64,
+      "books": 12,
+      "geography": 7,
+      "history": 1
+    },
+    "wiki_creation_years_all": {
+      "2016": 66,
+      "2017": 53,
+      "2018": 68,
+      "2019": 53,
+      "2020": 38,
+      "2021": 14,
+      "2022": 1,
+      "2024": 1,
+      "2025": 1
+    },
+    "wiki_creation_years_used": {
+      "2016": 66,
+      "2017": 53,
+      "2018": 68,
+      "2019": 53,
+      "2020": 38,
+      "2021": 14,
+      "2022": 1,
+      "2024": 1,
+      "2025": 1
+    }
+  },
+  "unseen_lcquad_entity": {
+    "dev": {
+      "eligible_count": 218,
+      "selected_count": 100,
+      "kinds": {
+        "ASK": 11,
+        "COUNT": 8,
+        "SELECT": 81
+      }
+    },
+    "test": {
+      "eligible_count": 563,
+      "selected_count": 300,
+      "kinds": {
+        "ASK": 36,
+        "COUNT": 23,
+        "SELECT": 241
+      }
+    }
+  }
+}

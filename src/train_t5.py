@@ -27,6 +27,7 @@ from transformers import (
     set_seed,
 )
 
+from src.freebase_format import canonicalize_sexpr, verbalized_to_sexpr
 from src.sparql_format import (
     STRUCTURAL_TOKENS,
     canonicalize_sparql,
@@ -37,6 +38,8 @@ from src.sparql_format import (
 PREFIXES = {
     "forward": "translate question to sparql: ",
     "reverse": "translate sparql to question: ",
+    "forward_fb": "translate question to freebase: ",
+    "reverse_fb": "translate freebase to question: ",
     "paraphrase": "Paraphrase this question: ",
 }
 
@@ -78,15 +81,20 @@ def load_qqp_paraphrases(max_train: int, max_eval: int, seed: int) -> tuple[list
     return collect("train", max_train), collect("validation", max_eval)
 
 
-def build_pair(row: dict, direction: str) -> tuple[str, str]:
-    """Return (source_text, target_text) for the chosen training direction."""
+def build_pair(row: dict, direction: str, task: str = "lcquad") -> tuple[str, str]:
+    """Return (source_text, target_text) for the chosen task and training direction."""
+    if direction == "paraphrase":
+        return PREFIXES["paraphrase"] + row["source_question"], row["target_question"]
+    if task == "grailqability":
+        if direction == "forward":
+            return PREFIXES["forward_fb"] + row["question"], row["verbalized"]
+        if direction == "reverse":
+            return PREFIXES["reverse_fb"] + row["verbalized"], row["question"]
     if direction == "forward":
         return PREFIXES["forward"] + row["question"], row["verbalized"]
     if direction == "reverse":
         return PREFIXES["reverse"] + row["verbalized"], row["question"]
-    if direction == "paraphrase":
-        return PREFIXES["paraphrase"] + row["source_question"], row["target_question"]
-    raise ValueError(f"Unsupported direction: {direction}")
+    raise ValueError(f"Unsupported task/direction: {task}/{direction}")
 
 
 class Seq2SeqTextDataset(Dataset):
@@ -99,9 +107,10 @@ class Seq2SeqTextDataset(Dataset):
         direction: str,
         max_source_len: int,
         max_target_len: int,
+        task: str = "lcquad",
     ) -> None:
         self.rows = rows
-        sources, targets = zip(*(build_pair(r, direction) for r in rows))
+        sources, targets = zip(*(build_pair(r, direction, task=task) for r in rows))
         model_inputs = tokenizer(
             list(sources),
             max_length=max_source_len,
@@ -146,7 +155,13 @@ def safe_decode(preds: np.ndarray, tokenizer, direction: str = "forward") -> lis
     return decoded
 
 
-def score_predictions(preds: list[str], rows: list[dict], direction: str) -> tuple[dict, list[dict]]:
+def score_predictions(
+    preds: list[str],
+    rows: list[dict],
+    direction: str,
+    task: str = "lcquad",
+    verbal_to_mid: dict[str, str] | None = None,
+) -> tuple[dict, list[dict]]:
     """Compute evaluation metrics and build per-record prediction logs."""
     records: list[dict] = []
     if direction == "forward":
@@ -157,31 +172,56 @@ def score_predictions(preds: list[str], rows: list[dict], direction: str) -> tup
             norm_pred = normalize_verbalized(pred)
             v_ok = norm_pred == row["verbalized"]
             v_match += int(v_ok)
-            pred_sparql = None
             s_ok = False
-            try:
-                pred_sparql = verbalized_to_sparql(norm_pred, strict=False)
-                s_ok = pred_sparql == canonicalize_sparql(row["sparql"])
-            except ValueError:
-                parse_errors += 1
-            s_match += int(s_ok)
-            records.append(
-                {
-                    "id": row["id"],
-                    "kind": row["kind"],
-                    "question": row["question"],
-                    "gold_verbalized": row["verbalized"],
-                    "pred_verbalized": norm_pred,
-                    "gold_sparql": row["sparql"],
-                    "pred_sparql": pred_sparql,
-                    "verbalized_match": v_ok,
-                    "sparql_match": s_ok,
-                }
-            )
+            kind_val = row.get("kind", row.get("level", row.get("qType", "")))
+
+            if task == "grailqability":
+                pred_sexpr = None
+                try:
+                    pred_sexpr = verbalized_to_sexpr(norm_pred, verbal_to_mid)
+                    s_ok = canonicalize_sexpr(pred_sexpr) == canonicalize_sexpr(row["s_expression"])
+                except ValueError:
+                    parse_errors += 1
+                s_match += int(s_ok)
+                records.append(
+                    {
+                        "id": row["id"],
+                        "kind": kind_val,
+                        "question": row["question"],
+                        "gold_verbalized": row["verbalized"],
+                        "pred_verbalized": norm_pred,
+                        "gold_s_expression": row["s_expression"],
+                        "pred_s_expression": pred_sexpr,
+                        "verbalized_match": v_ok,
+                        "sexpr_match": s_ok,
+                    }
+                )
+            else:
+                pred_sparql = None
+                try:
+                    pred_sparql = verbalized_to_sparql(norm_pred, strict=False)
+                    s_ok = pred_sparql == canonicalize_sparql(row["sparql"])
+                except ValueError:
+                    parse_errors += 1
+                s_match += int(s_ok)
+                records.append(
+                    {
+                        "id": row["id"],
+                        "kind": kind_val,
+                        "question": row["question"],
+                        "gold_verbalized": row["verbalized"],
+                        "pred_verbalized": norm_pred,
+                        "gold_sparql": row["sparql"],
+                        "pred_sparql": pred_sparql,
+                        "verbalized_match": v_ok,
+                        "sparql_match": s_ok,
+                    }
+                )
         n = max(len(rows), 1)
+        exact_key = "sexpr_exact_match" if task == "grailqability" else "sparql_exact_match"
         metrics = {
             "verbalized_exact_match": v_match / n,
-            "sparql_exact_match": s_match / n,
+            exact_key: s_match / n,
             "parse_error_rate": parse_errors / n,
         }
         return metrics, records
@@ -193,7 +233,7 @@ def score_predictions(preds: list[str], rows: list[dict], direction: str) -> tup
         records.append(
             {
                 "id": row["id"],
-                "kind": row["kind"],
+                "kind": row.get("kind", row.get("level", row.get("qType", ""))),
                 "verbalized": row["verbalized"],
                 "gold_question": row["question"],
                 "pred_question": pred,
@@ -233,8 +273,9 @@ def _find_lora_targets(model: torch.nn.Module, requested: list[str]) -> list[str
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", type=str, default="t5-small", help="Base T5/Flan-T5 checkpoint ID.")
+    ap.add_argument("--task", choices=("lcquad", "grailqability"), default="lcquad")
     ap.add_argument("--direction", choices=("forward", "reverse", "paraphrase"), default="forward")
-    ap.add_argument("--data-dir", type=Path, default=Path("data/processed"))
+    ap.add_argument("--data-dir", type=Path, default=None)
     ap.add_argument("--output-dir", type=Path, required=True)
     ap.add_argument("--max-train-samples", type=int, default=None)
     ap.add_argument("--max-eval-samples", type=int, default=None)
@@ -274,6 +315,17 @@ def main() -> None:
     set_seed(args.seed)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.data_dir is None:
+        args.data_dir = Path("data/grailqability/processed") if args.task == "grailqability" else Path("data/processed")
+
+    verbal_to_mid: dict[str, str] | None = None
+    if args.task == "grailqability":
+        for mv_cand in (args.data_dir.parent / "mid_vocab.json", Path("data/grailqability/mid_vocab.json")):
+            if mv_cand.exists():
+                m2v = json.loads(mv_cand.read_text(encoding="utf-8"))["mid_to_verbal"]
+                verbal_to_mid = {v: k for k, v in m2v.items()}
+                break
+
     is_paraphrase = args.direction == "paraphrase"
     if is_paraphrase:
         train_rows, dev_rows = load_qqp_paraphrases(
@@ -284,6 +336,9 @@ def main() -> None:
     else:
         train_rows = load_jsonl(args.data_dir / "train.jsonl")
         dev_rows = load_jsonl(args.data_dir / "dev.jsonl")
+        if args.task == "grailqability":
+            train_rows = [r for r in train_rows if r.get("qType") == "A"]
+            dev_rows = [r for r in dev_rows if r.get("qType") == "A"]
         if args.max_train_samples is not None:
             train_rows = train_rows[: args.max_train_samples]
         if args.max_eval_samples is not None:
@@ -328,10 +383,10 @@ def main() -> None:
             model.print_trainable_parameters()
 
     train_ds = Seq2SeqTextDataset(
-        train_rows, tokenizer, args.direction, args.max_source_len, args.max_target_len
+        train_rows, tokenizer, args.direction, args.max_source_len, args.max_target_len, task=args.task
     )
     dev_ds = Seq2SeqTextDataset(
-        dev_rows, tokenizer, args.direction, args.max_source_len, args.max_target_len
+        dev_rows, tokenizer, args.direction, args.max_source_len, args.max_target_len, task=args.task
     )
 
     tr_src_unk, tr_tgt_unk = count_unks(train_ds, tokenizer.unk_token_id)
@@ -349,8 +404,12 @@ def main() -> None:
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     print(f"Precision: {'bf16' if use_bf16 else 'fp32'} (device={'cuda' if torch.cuda.is_available() else 'cpu'})")
 
-    metric_for_best = "sparql_exact_match" if args.direction == "forward" else "eval_loss"
-    greater_is_better = args.direction == "forward"
+    if args.direction == "forward":
+        metric_for_best = "sexpr_exact_match" if args.task == "grailqability" else "sparql_exact_match"
+        greater_is_better = True
+    else:
+        metric_for_best = "eval_loss"
+        greater_is_better = False
 
     ta_params = inspect.signature(Seq2SeqTrainingArguments.__init__).parameters
     eval_key = "eval_strategy" if "eval_strategy" in ta_params else "evaluation_strategy"
@@ -383,7 +442,9 @@ def main() -> None:
     def compute_metrics(eval_pred) -> dict[str, float]:
         preds, _ = eval_pred
         decoded = safe_decode(preds, tokenizer, args.direction)
-        metrics, _ = score_predictions(decoded, dev_rows, args.direction)
+        metrics, _ = score_predictions(
+            decoded, dev_rows, args.direction, task=args.task, verbal_to_mid=verbal_to_mid
+        )
         return metrics
 
     collator = DataCollatorForSeq2Seq(tokenizer=tokenizer, model=model)
@@ -416,7 +477,9 @@ def main() -> None:
     else:
         dev_out = trainer.predict(dev_ds)
         dev_preds = safe_decode(dev_out.predictions, tokenizer, args.direction)
-        dev_metrics, dev_records = score_predictions(dev_preds, dev_rows, args.direction)
+        dev_metrics, dev_records = score_predictions(
+            dev_preds, dev_rows, args.direction, task=args.task, verbal_to_mid=verbal_to_mid
+        )
         if "test_loss" in dev_out.metrics:
             dev_metrics["loss"] = float(dev_out.metrics["test_loss"])
 
@@ -425,6 +488,7 @@ def main() -> None:
         )
 
     run_config = {
+        "task": args.task,
         "model": args.model,
         "direction": args.direction,
         "eval_only": args.eval_only,
@@ -456,12 +520,16 @@ def main() -> None:
 
     if args.eval_test and not is_paraphrase:
         test_rows = load_jsonl(args.data_dir / "test.jsonl")
+        if args.task == "grailqability":
+            test_rows = [r for r in test_rows if r.get("qType") == "A"]
         test_ds = Seq2SeqTextDataset(
-            test_rows, tokenizer, args.direction, args.max_source_len, args.max_target_len
+            test_rows, tokenizer, args.direction, args.max_source_len, args.max_target_len, task=args.task
         )
         test_out = trainer.predict(test_ds)
         test_preds = safe_decode(test_out.predictions, tokenizer, args.direction)
-        test_metrics, test_records = score_predictions(test_preds, test_rows, args.direction)
+        test_metrics, test_records = score_predictions(
+            test_preds, test_rows, args.direction, task=args.task, verbal_to_mid=verbal_to_mid
+        )
         if "test_loss" in test_out.metrics:
             test_metrics["loss"] = float(test_out.metrics["test_loss"])
         (args.output_dir / "test_predictions.json").write_text(

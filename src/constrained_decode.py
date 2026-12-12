@@ -16,6 +16,7 @@ import functools
 import inspect
 import json
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -320,7 +321,10 @@ class SPARQLStateMachine:
                 return _DecodeState(slot="DONE", triples=st.triples)
             if trie.is_terminal(nxt) and trie.legal_tokens(nxt).size == 0:
                 pid = trie.terminal_id(nxt)
-                if mask is not None and (pid in mask.masked_pred_ids or (st.subj_id >= 0 and (st.subj_id, pid) in mask.masked_head_rel)):
+                if mask is not None and (
+                    pid in mask.masked_pred_ids
+                    or (self.mode == "abox" and st.subj_id >= 0 and (st.subj_id, pid) in mask.masked_head_rel)
+                ):
                     return _DecodeState(slot="DONE", triples=st.triples)
                 return self._enter_object(st.triples, st.subj_id, pid)
             return _DecodeState(
@@ -342,7 +346,7 @@ class SPARQLStateMachine:
             if trie.is_terminal(nxt) and trie.legal_tokens(nxt).size == 0:
                 if (not st.is_rdf_type) and mask is not None:
                     eid = trie.terminal_id(nxt)
-                    if eid in mask.masked_entity_ids or (st.pred_id, eid) in mask.masked_rel_tail:
+                    if eid in mask.masked_entity_ids or (self.mode == "abox" and (st.pred_id, eid) in mask.masked_rel_tail):
                         return _DecodeState(slot="DONE", triples=st.triples)
                 return _DecodeState(slot="AFTER_OBJECT", triples=st.triples)
             return _DecodeState(
@@ -639,6 +643,14 @@ def _load_model_and_tokenizer(
     return model, tokenizer
 
 
+def _atomic_write_json(path: Path, data: object) -> None:
+    """Write JSON atomically via temp file + os.replace to survive interruptions cleanly."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def decode_records(
     model,
     tokenizer,
@@ -650,6 +662,9 @@ def decode_records(
     max_triples: int = 3,
     max_new_tokens: int = 128,
     device: torch.device | None = None,
+    existing_results: list[dict] | None = None,
+    checkpoint_path: Path | None = None,
+    checkpoint_every: int = 40,
 ) -> list[dict]:
     """Decode question records with constrained ABox/vocab beam search or unconstrained."""
     if device is None:
@@ -661,10 +676,15 @@ def decode_records(
             raise ValueError(f"ABoxIndex is required for mode={mode!r}")
         fsm = SPARQLStateMachine(tokenizer, abox, mode=mode, max_triples=max_triples)
 
-    results: list[dict] = []
+    results: list[dict] = list(existing_results) if existing_results else []
+    start_idx = len(results)
+    if start_idx >= len(rows):
+        return results[: len(rows)]
+
+    last_saved = start_idx
     t_start = time.perf_counter()
 
-    for b_start in range(0, len(rows), batch_size):
+    for b_start in range(start_idx, len(rows), batch_size):
         batch = rows[b_start : b_start + batch_size]
         prompts = ["translate question to sparql: " + r["question"] for r in batch]
         enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=192).to(device)
@@ -744,8 +764,11 @@ def decode_records(
                 }
             )
 
-        done = min(b_start + len(batch), len(rows))
-        if done % 100 == 0 or done == len(rows) or len(rows) <= 100:
+        done = len(results)
+        if checkpoint_path is not None and (done - last_saved >= checkpoint_every or done == len(rows)):
+            _atomic_write_json(checkpoint_path, results)
+            last_saved = done
+        if done % 20 == 0 or done == len(rows) or len(rows) <= 100:
             em = sum(x["sparql_match"] for x in results) / len(results)
             print(f"  decoded {done}/{len(rows)} ({time.perf_counter() - t_start:.1f}s) | top1_em={em:.4f}", flush=True)
 
@@ -766,7 +789,20 @@ def main() -> None:
     ap.add_argument("--max-triples", type=int, default=3)
     ap.add_argument("--max-new-tokens", type=int, default=128)
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--resume", action="store_true", help="Resume from existing --output file if present.")
+    ap.add_argument("--checkpoint-every", type=int, default=40, help="Save incremental --output every N records.")
     args = ap.parse_args()
+
+    rows = _load_records(args.input, args.limit)
+    existing_results: list[dict] = []
+    if args.resume and args.output.exists():
+        loaded = json.loads(args.output.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            existing_results = loaded
+            print(f"Resuming from {len(existing_results)}/{len(rows)} records in {args.output}", flush=True)
+            if len(existing_results) >= len(rows):
+                print("All requested records are already decoded.")
+                return
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
@@ -779,7 +815,6 @@ def main() -> None:
         abox = ABoxIndex.load(args.abox_dir, args.model_slug)
         print(f"Loaded ABoxIndex ({args.model_slug}) in {time.perf_counter() - t0:.2f}s", flush=True)
 
-    rows = _load_records(args.input, args.limit)
     results = decode_records(
         model=model,
         tokenizer=tokenizer,
@@ -791,10 +826,12 @@ def main() -> None:
         max_triples=args.max_triples,
         max_new_tokens=args.max_new_tokens,
         device=device,
+        existing_results=existing_results,
+        checkpoint_path=args.output,
+        checkpoint_every=args.checkpoint_every,
     )
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(args.output, results)
     print(f"Saved {len(results)} decoded records -> {args.output}")
 
 

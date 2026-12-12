@@ -5,7 +5,9 @@
       "ASK": 7,
       "SELECT": 80,
       "COUNT": 13
-    }
+    },
+    "avg_masked_head_rel": 1.46,
+    "avg_masked_rel_tail": 2.49
   },
   "dev_oov_vocab": {
     "count": 100,
@@ -25,7 +27,9 @@
       "SELECT": 239,
       "ASK": 25,
       "COUNT": 36
-    }
+    },
+    "avg_masked_head_rel": 1.48,
+    "avg_masked_rel_tail": 1.883
   },
   "test_oov_vocab": {
     "count": 300,

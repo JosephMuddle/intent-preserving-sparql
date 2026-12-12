@@ -4,6 +4,7 @@ dbpedia_endpoint/
 # built ABox tries, link dicts, preprocessed data, checkpoints & outputs
 abox_index/
 data/processed/
+data/grailqability/
 checkpoints/
 outputs/
 results/
@@ -14,10 +15,8 @@ cache/
 *.bin
 *.pt
 
-# local notes & planning docs (kept local-only)
-todo.md
-overview.md
-architecture.md
+# local notes & markdown files (kept local-only; already-tracked README.md remains tracked unless explicitly untracked)
+*.md
 
 # local config & secrets
 .env

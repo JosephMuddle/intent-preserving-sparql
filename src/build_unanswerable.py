@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from src.abox_index import ABoxIndex
+from src.eval_fuseki import execute_sparql, ping_fuseki, start_fuseki
 from src.sparql_format import (
     RDF_TYPE_VERBALIZED,
     TAG_TO_PREFIX,
@@ -30,6 +31,81 @@ from src.sparql_format import (
 DBO_PREFIX = TAG_TO_PREFIX["ontology"]
 _ATOM_RE = re.compile(r"\[[^\]]+\]|var_uri|var_x")
 _TRIPLE_IRI_RE = re.compile(r"<(http://dbpedia\.org/resource/[^>]+)>")
+_SPARQL_BODY_RE = re.compile(r"\{(.*)\}")
+_URI_VAR_RE = re.compile(r"\?uri\b")
+
+
+def _namespace_twin(pred_verb: str) -> str | None:
+    """Return `dbo:` <-> `dbp:` namespace twin for a verbalized predicate, if applicable."""
+    if pred_verb.endswith(" : property ]"):
+        return pred_verb[: -len(" : property ]")] + " : ontology ]"
+    if pred_verb.endswith(" : ontology ]"):
+        return pred_verb[: -len(" : ontology ]")] + " : property ]"
+    return None
+
+
+def _parse_sparql_triples(gold_sparql: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Extract WHERE body and split space-delimited triple tokens from canonical SPARQL."""
+    m = _SPARQL_BODY_RE.search(gold_sparql)
+    if not m:
+        return "", []
+    body = m.group(1).strip()
+    triples: list[tuple[str, str, str]] = []
+    for part in re.split(r"\s+\.\s+", body):
+        toks = part.strip().split()
+        if len(toks) == 3:
+            triples.append((toks[0], toks[1], toks[2]))
+    return body, triples
+
+
+def _query_alias_predicates(
+    body: str,
+    triple_sparql: tuple[str, str, str],
+    endpoint: str,
+    abox: ABoxIndex,
+    timeout: float = 10.0,
+) -> list[str]:
+    """Query Fuseki for predicates connecting the same `(subject, object)` pair as a gold triple."""
+    s_tok, p_tok, o_tok = triple_sparql
+    if "rdf-syntax-ns#type" in p_tok:
+        return []
+
+    body_ren = _URI_VAR_RE.sub("?__ans", body)
+    s_ren = _URI_VAR_RE.sub("?__ans", s_tok)
+    o_ren = _URI_VAR_RE.sub("?__ans", o_tok)
+
+    if s_tok.startswith("<") and o_tok.startswith("<"):
+        queries = [f"SELECT DISTINCT ?uri WHERE {{ {s_tok} ?uri {o_tok} }}"]
+    elif s_tok.startswith("<") and o_tok.startswith("?"):
+        queries = [
+            f"SELECT DISTINCT ?uri WHERE {{ {body_ren} . {s_tok} ?uri {o_ren} }}",
+            f"SELECT DISTINCT ?uri WHERE {{ {s_tok} {p_tok} ?__v . {s_tok} ?uri ?__v }}",
+        ]
+    elif o_tok.startswith("<") and s_tok.startswith("?"):
+        queries = [
+            f"SELECT DISTINCT ?uri WHERE {{ {body_ren} . {s_ren} ?uri {o_tok} }}",
+            f"SELECT DISTINCT ?uri WHERE {{ ?__v {p_tok} {o_tok} . ?__v ?uri {o_tok} }}",
+        ]
+    else:
+        return []
+
+    for q in queries:
+        st, ans = execute_sparql(q, endpoint, timeout)
+        if st != "ok" or not isinstance(ans, list) or not ans:
+            continue
+        aliases: list[str] = []
+        for iri in ans:
+            if not isinstance(iri, str):
+                continue
+            try:
+                verb = _iri_to_verbalized(iri)
+            except ValueError:
+                continue
+            if verb in abox.pred_to_id and verb != RDF_TYPE_VERBALIZED and verb not in aliases:
+                aliases.append(verb)
+        if aliases:
+            return aliases
+    return []
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -113,27 +189,78 @@ def _build_edge_deleted(
     split: str,
     target_n: int,
     rng: random.Random,
+    abox: ABoxIndex,
+    endpoint: str | None = None,
 ) -> list[dict]:
     candidates = []
     for row, triples in reachable:
-        non_type = [t for t in triples if t[1] != RDF_TYPE_VERBALIZED and (not t[0].startswith("var_") or not t[2].startswith("var_"))]
-        chosen_triples = non_type if non_type else triples
-        hr = []
-        rt = []
-        for s, p, o in chosen_triples:
-            if not s.startswith("var_") and [s, p] not in hr:
-                hr.append([s, p])
-            if p != RDF_TYPE_VERBALIZED and not o.startswith("var_") and [p, o] not in rt:
-                rt.append([p, o])
-        if hr or rt:
-            candidates.append((row, hr, rt))
+        body, sp_triples = _parse_sparql_triples(row["sparql"])
+        aligned = list(zip(triples, sp_triples)) if len(sp_triples) == len(triples) else [(t, None) for t in triples]
+        non_type = [
+            (t, sp_t)
+            for t, sp_t in aligned
+            if t[1] != RDF_TYPE_VERBALIZED and (not t[0].startswith("var_") or not t[2].startswith("var_"))
+        ]
+        chosen = non_type if non_type else aligned
+        if any(
+            not s.startswith("var_") or (p != RDF_TYPE_VERBALIZED and not o.startswith("var_"))
+            for (s, p, o), _ in chosen
+        ):
+            candidates.append((row, body, chosen))
 
+    # Consume rng identically to prior build so sampled IDs remain deterministic for seed=42.
     sampled_rows = _stratified_sample([c[0] for c in candidates], target_n, rng)
     by_id = {c[0]["id"]: c for c in candidates}
 
     out: list[dict] = []
     for row in sampled_rows:
-        _, hr, rt = by_id[row["id"]]
+        _, body, chosen = by_id[row["id"]]
+        gold_hr_by_s: dict[str, set[str]] = defaultdict(set)
+        all_hr_by_s: dict[str, set[str]] = defaultdict(set)
+        rt_pairs: list[list[str]] = []
+        rt_seen: set[tuple[str, str]] = set()
+
+        for (s, p, o), sp_t in chosen:
+            expanded_preds = [p]
+            twin = _namespace_twin(p)
+            if twin and twin in abox.pred_to_id and twin not in expanded_preds:
+                expanded_preds.append(twin)
+            if endpoint and sp_t is not None:
+                for alias in _query_alias_predicates(body, sp_t, endpoint, abox):
+                    if alias not in expanded_preds:
+                        expanded_preds.append(alias)
+                    alias_twin = _namespace_twin(alias)
+                    if alias_twin and alias_twin in abox.pred_to_id and alias_twin not in expanded_preds:
+                        expanded_preds.append(alias_twin)
+
+            if not s.startswith("var_") and s in abox.entity_to_id:
+                sid = abox.entity_to_id[s]
+                for ep in (p, twin):
+                    if ep and ep in abox.pred_to_id and abox.has_outgoing(sid, abox.pred_to_id[ep]):
+                        gold_hr_by_s[s].add(ep)
+                for ep in expanded_preds:
+                    pid = abox.pred_to_id.get(ep)
+                    if pid is not None and abox.has_outgoing(sid, pid):
+                        all_hr_by_s[s].add(ep)
+
+            if p != RDF_TYPE_VERBALIZED and not o.startswith("var_") and o in abox.entity_to_id:
+                oid = abox.entity_to_id[o]
+                for ep in expanded_preds:
+                    pid = abox.pred_to_id.get(ep)
+                    if pid is not None and abox.has_tail(pid, oid) and (ep, o) not in rt_seen:
+                        rt_seen.add((ep, o))
+                        rt_pairs.append([ep, o])
+
+        # Safety guard on subject edges: never wipe out all outgoing predicates via alias expansion.
+        hr_pairs: list[list[str]] = []
+        for s, cand_preds in all_hr_by_s.items():
+            sid = abox.entity_to_id[s]
+            all_out_pids = set(abox.outgoing_preds(sid).tolist())
+            cand_pids = {abox.pred_to_id[ep] for ep in cand_preds}
+            chosen_preds = gold_hr_by_s[s] if (len(all_out_pids - cand_pids) == 0 and gold_hr_by_s[s]) else cand_preds
+            for ep in sorted(chosen_preds):
+                hr_pairs.append([s, ep])
+
         out.append(
             {
                 "id": f"{row['id']}_edge",
@@ -144,8 +271,8 @@ def _build_edge_deleted(
                 "question": row["question"],
                 "gold_verbalized": row["verbalized"],
                 "gold_sparql": row["sparql"],
-                "masked_head_rel": hr,
-                "masked_rel_tail": rt,
+                "masked_head_rel": hr_pairs,
+                "masked_rel_tail": rt_pairs,
                 "masked_predicates": [],
                 "masked_entities": [],
             }
@@ -365,37 +492,53 @@ def main() -> None:
     ap.add_argument("--test-n", type=int, default=300)
     ap.add_argument("--num-synth-pairs", type=int, default=200)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--endpoint", type=str, default="http://localhost:3030/dbpedia/sparql")
+    ap.add_argument("--no-fuseki-aliases", action="store_true", help="Mask only gold + namespace twins (skip Fuseki co-occurring alias expansion).")
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
     abox = ABoxIndex.load(args.abox_dir, args.model_slug)
 
+    proc = None
+    endpoint = None if args.no_fuseki_aliases else args.endpoint
+    if endpoint and not ping_fuseki(endpoint):
+        print(f"Starting local Fuseki at {endpoint} for alias-predicate expansion...", flush=True)
+        proc = start_fuseki(args.dbpedia_dir)
+        print("Fuseki is ready.", flush=True)
+
     summary: dict[str, dict] = {}
     all_seed_rows: list[dict] = []
 
-    for split, target_n in (("dev", args.dev_n), ("test", args.test_n)):
-        rows = _load_jsonl(args.data_dir / f"{split}.jsonl")
-        all_seed_rows.extend(rows)
-        reachable = []
-        for r in rows:
-            triples = _parse_triples(r["verbalized"])
-            if triples is not None and _is_abox_reachable(triples, abox):
-                reachable.append((r, triples))
+    try:
+        for split, target_n in (("dev", args.dev_n), ("test", args.test_n)):
+            rows = _load_jsonl(args.data_dir / f"{split}.jsonl")
+            all_seed_rows.extend(rows)
+            reachable = []
+            for r in rows:
+                triples = _parse_triples(r["verbalized"])
+                if triples is not None and _is_abox_reachable(triples, abox):
+                    reachable.append((r, triples))
 
-        edge_rows = _build_edge_deleted(reachable, split, target_n, rng)
-        oov_rows = _build_oov_vocab(reachable, split, target_n, rng)
+            edge_rows = _build_edge_deleted(reachable, split, target_n, rng, abox=abox, endpoint=endpoint)
+            oov_rows = _build_oov_vocab(reachable, split, target_n, rng)
 
-        _write_jsonl(args.out_dir / f"{split}_edge_deleted.jsonl", edge_rows)
-        _write_jsonl(args.out_dir / f"{split}_oov_vocab.jsonl", oov_rows)
-        summary[f"{split}_edge_deleted"] = {
-            "count": len(edge_rows),
-            "kinds": dict(Counter(x["kind"] for x in edge_rows)),
-        }
-        summary[f"{split}_oov_vocab"] = {
-            "count": len(oov_rows),
-            "targets": dict(Counter(x["oov_target"] for x in oov_rows)),
-            "kinds": dict(Counter(x["kind"] for x in oov_rows)),
-        }
+            _write_jsonl(args.out_dir / f"{split}_edge_deleted.jsonl", edge_rows)
+            _write_jsonl(args.out_dir / f"{split}_oov_vocab.jsonl", oov_rows)
+            summary[f"{split}_edge_deleted"] = {
+                "count": len(edge_rows),
+                "kinds": dict(Counter(x["kind"] for x in edge_rows)),
+                "avg_masked_head_rel": round(sum(len(x["masked_head_rel"]) for x in edge_rows) / max(len(edge_rows), 1), 3),
+                "avg_masked_rel_tail": round(sum(len(x["masked_rel_tail"]) for x in edge_rows) / max(len(edge_rows), 1), 3),
+            }
+            summary[f"{split}_oov_vocab"] = {
+                "count": len(oov_rows),
+                "targets": dict(Counter(x["oov_target"] for x in oov_rows)),
+                "kinds": dict(Counter(x["kind"] for x in oov_rows)),
+            }
+    finally:
+        if proc is not None:
+            proc.terminate()
+            proc.wait(timeout=10)
 
     synth_rows = _build_type_consistent_pairs(
         all_seed_rows, abox, args.lcquad_dir, args.dbpedia_dir, args.num_synth_pairs, rng
